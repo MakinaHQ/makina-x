@@ -96,7 +96,7 @@ contract SetupBridgeEncoders is Script, AMGovCalldata, Constants, IntegrationIds
 
     /// @dev Single source of truth for cross-chain reference data. Edit here to add/adjust chains.
     function _chains() internal pure returns (ChainConfig[] memory chains) {
-        chains = new ChainConfig[](15);
+        chains = new ChainConfig[](17);
 
         // Ethereum Mainnet
         chains[0] = ChainConfig({chainId: 1, name: "Ethereum", cctpDomain: 0, cctpSupported: true, lzEid: 30101});
@@ -142,6 +142,12 @@ contract SetupBridgeEncoders is Script, AMGovCalldata, Constants, IntegrationIds
 
         // Tempo (no CCTP: LayerZero routes only)
         chains[14] = ChainConfig({chainId: 4217, name: "Tempo", cctpDomain: 0, cctpSupported: false, lzEid: 30410});
+
+        // X Layer
+        chains[15] = ChainConfig({chainId: 196, name: "XLayer", cctpDomain: 37, cctpSupported: true, lzEid: 30274});
+
+        // BNB Smart Chain (CCTP carries USYC only, without the Forwarding Service: LayerZero routes only)
+        chains[16] = ChainConfig({chainId: 56, name: "BSC", cctpDomain: 0, cctpSupported: false, lzEid: 30102});
     }
 
     /// @dev Builds the encoder registration calls for the local chain against every other chain, skipping the
