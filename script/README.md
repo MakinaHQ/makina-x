@@ -42,15 +42,26 @@ Note: This script performs deterministic deployment based on the deployer wallet
 forge script script/deploy/SetupBridgeEncoders.s.sol --rpc-url <network-alias> <wallet-options> --slow --broadcast -vvvv
 ```
 
-A deployment is either staging, where the deployer keeps sole control of the `AccessManager`, or production, where control is handed to the configured accounts at step 2. Each flavor has one optional `.env` setting.
+A deployment is either staging, where the deployer keeps sole control of the `AccessManager`, or production, where control is handed to the configured accounts at step 2. Each flavor has optional `.env` settings.
 
 ### Staging: skip the AccessManager setup (step 2)
 
-Set `SKIP_AM_SETUP=true` to skip the `AccessManager` setup at step 2 (function roles and role grants). The deployer keeps the `ADMIN_ROLE` and runs step 3 and the module creation scripts directly. Leave unset (or `false`) for production.
+Set `SKIP_AM_SETUP=true` to skip the `AccessManager` setup at step 2 (function roles and role grants). Every function stays restricted to the `ADMIN_ROLE`, which the deployer keeps to run step 3 and the module creation scripts directly. Leave unset (or `false`) for production.
+
+### Production: keep infra setup access (step 2)
+
+Set `KEEP_INFRA_SETUP_ACCESS=true` at step 2 for the deployer to be able to run step 3, and further infra setup, without delay on the newly deployed `AccessManager`, despite the production access setup: it keeps the `ADMIN_ROLE` and is granted the `INFRA_CONFIG_ROLE` and the `INFRA_UPGRADE_ROLE`, with no execution delay. Step 3 is then broadcast from the deployer wallet. The input file still holds the final role grants only, so it must not grant any role to the deployer. Not compatible with `SKIP_AM_SETUP`.
+
+Once the setup is done, on each chain, check that the super admin holds the `ADMIN_ROLE`, then renounce the deployer's roles:
+
+```shell
+cast call <access-manager> "hasRole(uint64,address)(bool,uint32)" 0 <super-admin> --rpc-url <network-alias>
+for role in 1 6 0; do cast send <access-manager> "renounceRole(uint64,address)" $role <deployer> --rpc-url <network-alias> <wallet-options>; done
+```
 
 ### Production: view mode (step 3)
 
-In production, step 3 is run from an account holding the `INFRA_CONFIG_ROLE`. Set `VIEW_MODE=true` to log each call's target (bridge encoder) and calldata for the account to submit, alongside its `AccessManager.schedule` wrapper for roles with an execution delay, instead of broadcasting. The target chain's `--rpc-url` is still required, as the script selects the chain via its chain id. Leave the variable unset (or `false`) to broadcast.
+Otherwise, in production, step 3 is run from an account holding the `INFRA_CONFIG_ROLE`. Set `VIEW_MODE=true` to log each call's target (bridge encoder) and calldata for the account to submit, alongside its `AccessManager.schedule` wrapper for roles with an execution delay, instead of broadcasting. The target chain's `--rpc-url` is still required, as the script selects the chain via its chain id. Leave the variable unset (or `false`) to broadcast.
 
 ## Module Instances
 

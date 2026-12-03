@@ -10,12 +10,15 @@ import {Base} from "../../test/base/Base.sol";
 /// @notice Deploys the MakinaX infra and runs its registry and AccessManager setup in a single broadcast.
 ///
 /// Env vars (unless `setFilenames` was called):
-///   INFRA_INPUT_FILENAME     - infra input file holding the deployment parameters
-///                              (under script/deploy/inputs/infra/)
-///   INFRA_OUTPUT_FILENAME    - infra output file to write the deployed contract addresses to
-///                              (under script/deploy/outputs/infra/)
-///   SKIP_AM_SETUP (optional) - if true, skips the AccessManager function roles and role grants setup,
-///                              leaving the deployer as sole admin (for staging infra deployments)
+///   INFRA_INPUT_FILENAME               - infra input file holding the deployment parameters
+///                                        (under script/deploy/inputs/infra/)
+///   INFRA_OUTPUT_FILENAME              - infra output file to write the deployed contract addresses to
+///                                        (under script/deploy/outputs/infra/)
+///   SKIP_AM_SETUP (optional)           - if true, skips the AccessManager function roles and role grants setup,
+///                                        leaving the deployer as sole admin (for staging infra deployments)
+///   KEEP_INFRA_SETUP_ACCESS (optional) - if true, keeps the deployer's ADMIN_ROLE and grants it INFRA_CONFIG_ROLE
+///                                        and INFRA_UPGRADE_ROLE with no delay, for further setup (for production
+///                                        deployments, incompatible with SKIP_AM_SETUP)
 contract DeployMakinaX is Base, Script, CreateXUtils {
     MakinaXInfra private _infra;
     uint16[] private _bridgeIds;
@@ -27,6 +30,7 @@ contract DeployMakinaX is Base, Script, CreateXUtils {
     address public deployer;
 
     bool public skipAMSetup;
+    bool public keepInfraSetupAccess;
 
     /// @dev Test hook to set the input and output filenames explicitly, instead of having `run` resolve them from
     ///      the env vars. An empty output filename skips writing the output file.
@@ -43,9 +47,15 @@ contract DeployMakinaX is Base, Script, CreateXUtils {
         skipAMSetup = _skip;
     }
 
-    /// @dev Reads `SKIP_AM_SETUP` and calls `setFilenames` with this script's env vars.
+    /// @dev Test hook: keeps the deployer's access for further setup.
+    function setKeepInfraSetupAccess(bool _keep) public {
+        keepInfraSetupAccess = _keep;
+    }
+
+    /// @dev Reads `SKIP_AM_SETUP` and `KEEP_INFRA_SETUP_ACCESS`, and calls `setFilenames` with this script's env vars.
     function loadParamsFromEnv() public {
         skipAMSetup = vm.envOr("SKIP_AM_SETUP", false);
+        keepInfraSetupAccess = vm.envOr("KEEP_INFRA_SETUP_ACCESS", false);
         setFilenames(vm.envString("INFRA_INPUT_FILENAME"), vm.envString("INFRA_OUTPUT_FILENAME"));
     }
 
@@ -57,6 +67,10 @@ contract DeployMakinaX is Base, Script, CreateXUtils {
         if (bytes(inputJson).length == 0) {
             loadParamsFromEnv();
         }
+
+        require(
+            !(skipAMSetup && keepInfraSetupAccess), "DeployMakinaX: SKIP_AM_SETUP and KEEP_INFRA_SETUP_ACCESS both set"
+        );
 
         vm.startBroadcast();
 
@@ -88,13 +102,19 @@ contract DeployMakinaX is Base, Script, CreateXUtils {
         setupMakinaXRegistry(_infra, feeCollector, _bridgeIds, _bridgeEncoders);
 
         if (!skipAMSetup) {
-            // Setup AccessManager function roles.
-            setupAMFunctionRoles(_infra, _bridgeIds, _bridgeEncoders);
-
-            // Grant the configured roles, revoke the deployer.
-            setupAccessManagerRoles(
-                _infra.accessManager, _parseSuperAdminRoleGrant(), _parseOtherRoleGrants(), deployer
-            );
+            _infra.accessManager
+                .multicall(
+                    _concat(
+                        _setTargetFunctionRoleCalls(makinaXAMFunctionRoles(_infra, _bridgeIds, _bridgeEncoders)),
+                        _accessManagerRolesCalls(
+                            _infra.accessManager,
+                            _parseSuperAdminRoleGrant(),
+                            _parseOtherRoleGrants(),
+                            deployer,
+                            keepInfraSetupAccess
+                        )
+                    )
+                );
         }
 
         // Transfer the ownership of the AccessManager's proxy admin to the AccessManager itself.

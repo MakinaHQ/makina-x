@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BUSL-1.1
 pragma solidity 0.8.35;
 
+import {IAccessManager} from "@openzeppelin/contracts/access/manager/IAccessManager.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {TransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
 import {ProxyAdmin} from "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol";
@@ -34,6 +35,13 @@ abstract contract Base is IRCodeReader, ProxyUtils, SaltDomains, IntegrationIds 
         uint64 roleId;
         address account;
         uint32 executionDelay;
+    }
+
+    /// @dev A `setTargetFunctionRole` assignment.
+    struct AMFunctionRole {
+        address target;
+        bytes4[] selectors;
+        uint64 roleId;
     }
 
     struct FlashLoanProviders {
@@ -81,22 +89,101 @@ abstract contract Base is IRCodeReader, ProxyUtils, SaltDomains, IntegrationIds 
         }
     }
 
-    function setupAMFunctionRoles(MakinaXInfra memory deployment, uint16[] memory bridgeIds, address[] memory encoders)
-        internal
-    {
+    ///
+    /// ACCESS MANAGER SETUP
+    ///
+
+    function setupAccessManagerRoles(
+        AccessManagerUpgradeable accessManager,
+        AMRoleGrant memory superAdminRoleGrant,
+        AMRoleGrant[] memory otherRoleGrants,
+        address deployer,
+        bool keepInfraSetupAccess
+    ) internal {
+        accessManager.multicall(
+            _accessManagerRolesCalls(
+                accessManager, superAdminRoleGrant, otherRoleGrants, deployer, keepInfraSetupAccess
+            )
+        );
+    }
+
+    function transferAccessManagerOwnership(AccessManagerUpgradeable accessManager) internal {
+        Ownable(getProxyAdmin(address(accessManager))).transferOwnership(address(accessManager));
+    }
+
+    /// @dev AccessManager calls granting the super admin role and the other roles, and setting GUARDIAN_ROLE as
+    ///      guardian of the non-admin roles. Then the deployer:
+    ///      - with `keepInfraSetupAccess`, keeps its ADMIN_ROLE and is granted INFRA_CONFIG_ROLE and INFRA_UPGRADE_ROLE
+    ///        with no delay, for further setup. The role grants must then exclude it.
+    ///      - otherwise, loses its ADMIN_ROLE, unless it is the super admin.
+    function _accessManagerRolesCalls(
+        AccessManagerUpgradeable accessManager,
+        AMRoleGrant memory superAdminRoleGrant,
+        AMRoleGrant[] memory otherRoleGrants,
+        address deployer,
+        bool keepInfraSetupAccess
+    ) internal view returns (bytes[] memory calls) {
+        if (keepInfraSetupAccess) {
+            require(superAdminRoleGrant.account != deployer, "Base: deployer in role grants");
+            for (uint256 i; i < otherRoleGrants.length; ++i) {
+                require(otherRoleGrants[i].account != deployer, "Base: deployer in role grants");
+            }
+        }
+
+        uint64[3] memory guardedRoles =
+            [Roles.INFRA_CONFIG_ROLE, Roles.STRATEGY_DEPLOYMENT_ROLE, Roles.INFRA_UPGRADE_ROLE];
+        bool revokeDeployer = !keepInfraSetupAccess && deployer != superAdminRoleGrant.account;
+
+        calls = new bytes[](
+            1 + otherRoleGrants.length + guardedRoles.length + (keepInfraSetupAccess ? 2 : 0) + (revokeDeployer ? 1 : 0)
+        );
+        uint256 n;
+
+        // Grant super admin role
+        calls[n++] = _grantRoleCall(superAdminRoleGrant);
+
+        // Grant other roles
+        for (uint256 i; i < otherRoleGrants.length; ++i) {
+            calls[n++] = _grantRoleCall(otherRoleGrants[i]);
+        }
+
+        // Set GUARDIAN_ROLE as guardian of the non-admin roles
+        for (uint256 i; i < guardedRoles.length; ++i) {
+            calls[n++] = abi.encodeCall(IAccessManager.setRoleGuardian, (guardedRoles[i], Roles.GUARDIAN_ROLE));
+        }
+
+        if (keepInfraSetupAccess) {
+            calls[n++] = abi.encodeCall(IAccessManager.grantRole, (Roles.INFRA_CONFIG_ROLE, deployer, 0));
+            calls[n++] = abi.encodeCall(IAccessManager.grantRole, (Roles.INFRA_UPGRADE_ROLE, deployer, 0));
+        }
+
+        if (revokeDeployer) {
+            calls[n++] = abi.encodeCall(IAccessManager.revokeRole, (accessManager.ADMIN_ROLE(), deployer));
+        }
+    }
+
+    ///
+    /// ACCESS MANAGER FUNCTION ROLES
+    ///
+
+    /// @dev The function roles of the infra contracts, and of the bridge encoders in the order of `bridgeIds`.
+    function makinaXAMFunctionRoles(
+        MakinaXInfra memory deployment,
+        uint16[] memory bridgeIds,
+        address[] memory encoders
+    ) internal view returns (AMFunctionRole[] memory functionRoles) {
         require(bridgeIds.length == encoders.length, "bridge encoders length mismatch");
 
-        AccessManagerUpgradeable accessManager = deployment.accessManager;
+        functionRoles = new AMFunctionRole[](7 + 2 * bridgeIds.length);
 
         // Transparent Proxy Admins
         bytes4[] memory proxyAdminSelectors = _proxyAdminAMSelectors();
-        accessManager.setTargetFunctionRole(
-            getProxyAdmin(address(accessManager)), proxyAdminSelectors, Roles.INFRA_UPGRADE_ROLE
+        functionRoles[0] = AMFunctionRole(
+            getProxyAdmin(address(deployment.accessManager)), proxyAdminSelectors, Roles.INFRA_UPGRADE_ROLE
         );
-        accessManager.setTargetFunctionRole(
-            getProxyAdmin(address(deployment.registry)), proxyAdminSelectors, Roles.INFRA_UPGRADE_ROLE
-        );
-        accessManager.setTargetFunctionRole(
+        functionRoles[1] =
+            AMFunctionRole(getProxyAdmin(address(deployment.registry)), proxyAdminSelectors, Roles.INFRA_UPGRADE_ROLE);
+        functionRoles[2] = AMFunctionRole(
             getProxyAdmin(address(deployment.moduleFactory)), proxyAdminSelectors, Roles.INFRA_UPGRADE_ROLE
         );
 
@@ -106,78 +193,70 @@ abstract contract Base is IRCodeReader, ProxyUtils, SaltDomains, IntegrationIds 
         registryComponentSelectors[1] = MakinaXRegistry.setModuleImplementation.selector;
         registryComponentSelectors[2] = MakinaXRegistry.setFlashLoanModule.selector;
         registryComponentSelectors[3] = MakinaXRegistry.setBridgeEncoder.selector;
-        accessManager.setTargetFunctionRole(
-            address(deployment.registry), registryComponentSelectors, Roles.INFRA_UPGRADE_ROLE
-        );
+        functionRoles[3] =
+            AMFunctionRole(address(deployment.registry), registryComponentSelectors, Roles.INFRA_UPGRADE_ROLE);
 
         // MakinaXRegistry fee collector setter
         bytes4[] memory registryConfigSelectors = new bytes4[](1);
         registryConfigSelectors[0] = MakinaXRegistry.setFeeCollector.selector;
-        accessManager.setTargetFunctionRole(
-            address(deployment.registry), registryConfigSelectors, Roles.INFRA_CONFIG_ROLE
-        );
+        functionRoles[4] =
+            AMFunctionRole(address(deployment.registry), registryConfigSelectors, Roles.INFRA_CONFIG_ROLE);
 
         // ModuleFactory deployment functions
         bytes4[] memory factoryDeploySelectors = new bytes4[](2);
         factoryDeploySelectors[0] = ModuleFactory.createModule.selector;
         factoryDeploySelectors[1] = ModuleFactory.setFreeDeployment.selector;
-        accessManager.setTargetFunctionRole(
-            address(deployment.moduleFactory), factoryDeploySelectors, Roles.STRATEGY_DEPLOYMENT_ROLE
-        );
+        functionRoles[5] =
+            AMFunctionRole(address(deployment.moduleFactory), factoryDeploySelectors, Roles.STRATEGY_DEPLOYMENT_ROLE);
 
         // ModuleFactory config setters
         bytes4[] memory factoryConfigSelectors = new bytes4[](2);
         factoryConfigSelectors[0] = ModuleFactory.setDefaultProvider.selector;
         factoryConfigSelectors[1] = ModuleFactory.setDefaultSwapFeeRate.selector;
-        accessManager.setTargetFunctionRole(
-            address(deployment.moduleFactory), factoryConfigSelectors, Roles.INFRA_CONFIG_ROLE
-        );
+        functionRoles[6] =
+            AMFunctionRole(address(deployment.moduleFactory), factoryConfigSelectors, Roles.INFRA_CONFIG_ROLE);
 
         // Bridge encoders
         for (uint256 i; i < bridgeIds.length; ++i) {
-            accessManager.setTargetFunctionRole(
-                getProxyAdmin(encoders[i]), proxyAdminSelectors, Roles.INFRA_UPGRADE_ROLE
-            );
-            accessManager.setTargetFunctionRole(
-                encoders[i], _bridgeEncoderAMSelectors(bridgeIds[i]), Roles.INFRA_CONFIG_ROLE
-            );
+            functionRoles[7 + 2 * i] =
+                AMFunctionRole(getProxyAdmin(encoders[i]), proxyAdminSelectors, Roles.INFRA_UPGRADE_ROLE);
+            functionRoles[8 + 2 * i] =
+                AMFunctionRole(encoders[i], _bridgeEncoderAMSelectors(bridgeIds[i]), Roles.INFRA_CONFIG_ROLE);
         }
-    }
-
-    function setupAccessManagerRoles(
-        AccessManagerUpgradeable accessManager,
-        AMRoleGrant memory superAdminRoleGrant,
-        AMRoleGrant[] memory otherRoleGrants,
-        address deployer
-    ) internal {
-        uint64 adminRole = accessManager.ADMIN_ROLE();
-
-        // Grant non-super-admin roles
-        for (uint256 i; i < otherRoleGrants.length; ++i) {
-            _grantRole(accessManager, otherRoleGrants[i]);
-        }
-
-        // set guardian role for of all other non-super-admin roles
-        accessManager.setRoleGuardian(Roles.STRATEGY_DEPLOYMENT_ROLE, Roles.GUARDIAN_ROLE);
-        accessManager.setRoleGuardian(Roles.INFRA_CONFIG_ROLE, Roles.GUARDIAN_ROLE);
-        accessManager.setRoleGuardian(Roles.INFRA_UPGRADE_ROLE, Roles.GUARDIAN_ROLE);
-
-        // Grant super admin role
-        _grantRole(accessManager, superAdminRoleGrant);
-
-        // Revoke super admin role from the deployer
-        if (deployer != superAdminRoleGrant.account) {
-            accessManager.revokeRole(adminRole, deployer);
-        }
-    }
-
-    function transferAccessManagerOwnership(AccessManagerUpgradeable accessManager) internal {
-        Ownable(getProxyAdmin(address(accessManager))).transferOwnership(address(accessManager));
     }
 
     ///
     /// ACCESS MANAGER INFRA UTILS
     ///
+
+    function _concat(bytes[] memory a, bytes[] memory b) internal pure returns (bytes[] memory calls) {
+        calls = new bytes[](a.length + b.length);
+        for (uint256 i; i < a.length; ++i) {
+            calls[i] = a[i];
+        }
+        for (uint256 i; i < b.length; ++i) {
+            calls[a.length + i] = b[i];
+        }
+    }
+
+    function _setTargetFunctionRoleCalls(AMFunctionRole[] memory functionRoles)
+        internal
+        pure
+        returns (bytes[] memory calls)
+    {
+        calls = new bytes[](functionRoles.length);
+        for (uint256 i; i < functionRoles.length; ++i) {
+            calls[i] = abi.encodeCall(
+                IAccessManager.setTargetFunctionRole,
+                (functionRoles[i].target, functionRoles[i].selectors, functionRoles[i].roleId)
+            );
+        }
+    }
+
+    function _grantRoleCall(AMRoleGrant memory roleGrant) private pure returns (bytes memory) {
+        require(roleGrant.account != address(0), "zero roleGrant account address");
+        return abi.encodeCall(IAccessManager.grantRole, (roleGrant.roleId, roleGrant.account, roleGrant.executionDelay));
+    }
 
     function _bridgeEncoderAMSelectors(uint16 bridgeId) internal pure returns (bytes4[] memory selectors) {
         if (bridgeId == ACROSS_V4_BRIDGE_ID) {
@@ -200,11 +279,6 @@ abstract contract Base is IRCodeReader, ProxyUtils, SaltDomains, IntegrationIds 
     function _proxyAdminAMSelectors() internal pure returns (bytes4[] memory selectors) {
         selectors = new bytes4[](1);
         selectors[0] = ProxyAdmin.upgradeAndCall.selector;
-    }
-
-    function _grantRole(AccessManagerUpgradeable accessManager, AMRoleGrant memory roleGrant) private {
-        require(roleGrant.account != address(0), "zero roleGrant account address");
-        accessManager.grantRole(roleGrant.roleId, roleGrant.account, roleGrant.executionDelay);
     }
 
     ///
