@@ -4,10 +4,12 @@ pragma solidity 0.8.35;
 import {Test} from "forge-std/Test.sol";
 import {Vm} from "forge-std/Vm.sol";
 
-import {IAccessManager} from "@openzeppelin/contracts/access/manager/IAccessManager.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
 import {ProxyAdmin} from "@openzeppelin/contracts/proxy/transparent/ProxyAdmin.sol";
+import {
+    AccessManagerUpgradeable
+} from "@openzeppelin/contracts-upgradeable/access/manager/AccessManagerUpgradeable.sol";
 
 import {Errors} from "src/libraries/Errors.sol";
 import {IMakinaXModule} from "src/interfaces/IMakinaXModule.sol";
@@ -42,10 +44,12 @@ contract Deploy_Scripts_Test is Base, Constants, Test {
         vm.setEnv("INFRA_INPUT_FILENAME", filename);
         vm.setEnv("INFRA_OUTPUT_FILENAME", filename);
         vm.setEnv("SKIP_AM_SETUP", "true");
+        vm.setEnv("KEEP_INFRA_SETUP_ACCESS", "true");
         deployMakinaX = new DeployMakinaX();
         deployMakinaX.loadParamsFromEnv();
 
         assertTrue(deployMakinaX.skipAMSetup());
+        assertTrue(deployMakinaX.keepInfraSetupAccess());
         assertEq(deployMakinaX.outputPath(), string.concat(basePath, "outputs/infra/", filename));
 
         address superAdmin = vm.parseJsonAddress(deployMakinaX.inputJson(), ".superAdminRoleGrant.account");
@@ -186,11 +190,135 @@ contract Deploy_Scripts_Test is Base, Constants, Test {
             }
         }
 
-        _assertAMFunctionRoles(accessManager, infra, bridgeIds, bridgeEncoders);
-        _assertAMRoleGrants(accessManager, inputJson);
+        _assertAMFunctionRoles(infra.accessManager, infra, bridgeIds, bridgeEncoders, true);
+        _assertRoleGuardians(infra.accessManager);
+        _assertAMRoleGrants(infra.accessManager, inputJson);
+
+        // The deployer no longer holds ADMIN_ROLE
+        (bool isMember,) = infra.accessManager.hasRole(infra.accessManager.ADMIN_ROLE(), deployMakinaX.deployer());
+        assertFalse(isMember);
 
         // The AccessManager's own proxy admin is owned by the AccessManager itself
         assertEq(Ownable(getProxyAdmin(accessManager)).owner(), accessManager);
+    }
+
+    function testScript_DeployMakinaX_SkipAMSetup() public {
+        vm.createSelectFork({urlOrAlias: getChain(ETHEREUM_CHAIN_ID).chainAlias});
+
+        deployMakinaX = new DeployMakinaX();
+        deployMakinaX.setFilenames(_testFilename(), "");
+        deployMakinaX.setSkipAMSetup(true);
+        deployMakinaX.run();
+
+        (MakinaXInfra memory infra, uint16[] memory bridgeIds, address[] memory bridgeEncoders) =
+            deployMakinaX.deployment();
+        address accessManager = address(infra.accessManager);
+
+        // Every function stays restricted to ADMIN_ROLE, which the deployer keeps as sole holder
+        _assertAMFunctionRoles(infra.accessManager, infra, bridgeIds, bridgeEncoders, false);
+        uint64 adminRole = infra.accessManager.ADMIN_ROLE();
+        (bool isMember,) = infra.accessManager.hasRole(adminRole, deployMakinaX.deployer());
+        assertTrue(isMember);
+        (isMember,) = infra.accessManager
+            .hasRole(adminRole, vm.parseJsonAddress(deployMakinaX.inputJson(), ".superAdminRoleGrant.account"));
+        assertFalse(isMember);
+
+        // The AccessManager's own proxy admin is owned by the AccessManager itself
+        assertEq(Ownable(getProxyAdmin(accessManager)).owner(), accessManager);
+    }
+
+    function testScript_DeployMakinaX_KeepInfraSetupAccess() public {
+        vm.createSelectFork({urlOrAlias: getChain(ETHEREUM_CHAIN_ID).chainAlias});
+
+        deployMakinaX = new DeployMakinaX();
+        deployMakinaX.setFilenames(_testFilename(), "");
+        deployMakinaX.setKeepInfraSetupAccess(true);
+        deployMakinaX.run();
+
+        (MakinaXInfra memory infra, uint16[] memory bridgeIds, address[] memory bridgeEncoders) =
+            deployMakinaX.deployment();
+
+        // The AccessManager setup runs as in production
+        _assertAMFunctionRoles(infra.accessManager, infra, bridgeIds, bridgeEncoders, true);
+        _assertRoleGuardians(infra.accessManager);
+        _assertAMRoleGrants(infra.accessManager, deployMakinaX.inputJson());
+
+        // The deployer keeps its infra setup access
+        _assertKeepsInfraSetupAccess(infra.accessManager, deployMakinaX.deployer());
+
+        // So it runs the bridge encoders setup directly, without governance
+        SetupBridgeEncoders setupBridgeEncoders = new SetupBridgeEncoders();
+        setupBridgeEncoders.setParams(address(infra.accessManager), bridgeIds, bridgeEncoders);
+        setupBridgeEncoders.run();
+
+        assertEq(ICctpV2BridgeEncoder(infra.registry.getBridgeEncoder(CCTP_V2_BRIDGE_ID)).getCctpDomain(42161), 3);
+        assertEq(
+            ILayerZeroV2BridgeEncoder(infra.registry.getBridgeEncoder(LAYER_ZERO_V2_BRIDGE_ID)).getLzEndpointId(42161),
+            30110
+        );
+    }
+
+    function testScript_DeployMakinaX_RevertWhen_SkipAMSetupAndKeepInfraSetupAccess() public {
+        deployMakinaX = new DeployMakinaX();
+        deployMakinaX.setFilenames(_testFilename(), "");
+        deployMakinaX.setSkipAMSetup(true);
+        deployMakinaX.setKeepInfraSetupAccess(true);
+
+        // Skipping the AccessManager setup already leaves the deployer as sole admin
+        vm.expectRevert(bytes("DeployMakinaX: SKIP_AM_SETUP and KEEP_INFRA_SETUP_ACCESS both set"));
+        deployMakinaX.run();
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function test_SetupAccessManagerRoles_RevertWhen_KeepInfraSetupAccessAndDeployerIsSuperAdmin() public {
+        address admin = address(this);
+        AccessManagerUpgradeable accessManager = _deployAccessManager(admin, admin);
+
+        // The deployer renounces its access once the setup is done, so it cannot be a final role holder
+        AMRoleGrant memory superAdminRoleGrant = AMRoleGrant({roleId: 0, account: admin, executionDelay: 0});
+
+        vm.expectRevert(bytes("Base: deployer in role grants"));
+        setupAccessManagerRoles(accessManager, superAdminRoleGrant, new AMRoleGrant[](0), admin, true);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function test_SetupAccessManagerRoles_RevertWhen_KeepInfraSetupAccessAndRoleGrantedToDeployer() public {
+        address admin = address(this);
+        AccessManagerUpgradeable accessManager = _deployAccessManager(admin, admin);
+
+        AMRoleGrant memory superAdminRoleGrant =
+            AMRoleGrant({roleId: 0, account: makeAddr("MakinaDAO"), executionDelay: 0});
+        AMRoleGrant[] memory otherRoleGrants = new AMRoleGrant[](1);
+        // A delayed grant would clash with the deployer's undelayed infra setup access
+        otherRoleGrants[0] = AMRoleGrant({roleId: Roles.INFRA_CONFIG_ROLE, account: admin, executionDelay: 1 days});
+
+        vm.expectRevert(bytes("Base: deployer in role grants"));
+        setupAccessManagerRoles(accessManager, superAdminRoleGrant, otherRoleGrants, admin, true);
+    }
+
+    function test_SetupAccessManagerRoles_KeepsAdminRoleWhenDeployerIsSuperAdmin() public {
+        address admin = address(this);
+        AccessManagerUpgradeable accessManager = _deployAccessManager(admin, admin);
+
+        AMRoleGrant memory superAdminRoleGrant = AMRoleGrant({roleId: 0, account: admin, executionDelay: 0});
+        setupAccessManagerRoles(accessManager, superAdminRoleGrant, new AMRoleGrant[](0), admin, false);
+
+        (bool isMember,) = accessManager.hasRole(accessManager.ADMIN_ROLE(), admin);
+        assertTrue(isMember);
+    }
+
+    /// forge-config: default.allow_internal_expect_revert = true
+    function test_SetupAccessManagerRoles_RevertWhen_ZeroRoleGrantAccount() public {
+        address admin = address(this);
+        AccessManagerUpgradeable accessManager = _deployAccessManager(admin, admin);
+
+        AMRoleGrant memory superAdminRoleGrant =
+            AMRoleGrant({roleId: 0, account: makeAddr("MakinaDAO"), executionDelay: 0});
+        AMRoleGrant[] memory otherRoleGrants = new AMRoleGrant[](1);
+        otherRoleGrants[0] = AMRoleGrant({roleId: Roles.INFRA_CONFIG_ROLE, account: address(0), executionDelay: 0});
+
+        vm.expectRevert(bytes("zero roleGrant account address"));
+        setupAccessManagerRoles(accessManager, superAdminRoleGrant, otherRoleGrants, admin, false);
     }
 
     function testScript_CreateModule() public {
@@ -387,27 +515,37 @@ contract Deploy_Scripts_Test is Base, Constants, Test {
         assertFalse(module.suspendedByProvider());
     }
 
+    /// @dev With `amSetup` false, every function is expected restricted to ADMIN_ROLE, the AccessManager's default.
     function _assertAMFunctionRoles(
-        address accessManager,
+        AccessManagerUpgradeable accessManager,
         MakinaXInfra memory infra,
         uint16[] memory bridgeIds,
-        address[] memory bridgeEncoders
+        address[] memory bridgeEncoders,
+        bool amSetup
     ) internal view {
+        uint64 adminRole = accessManager.ADMIN_ROLE();
+        uint64 upgradeRole = amSetup ? Roles.INFRA_UPGRADE_ROLE : adminRole;
+        uint64 configRole = amSetup ? Roles.INFRA_CONFIG_ROLE : adminRole;
+        uint64 deploymentRole = amSetup ? Roles.STRATEGY_DEPLOYMENT_ROLE : adminRole;
+
         // Transparent proxy admins' upgradeAndCall is guarded by INFRA_UPGRADE_ROLE
         assertEq(
-            IAccessManager(accessManager)
-                .getTargetFunctionRole(getProxyAdmin(accessManager), ProxyAdmin.upgradeAndCall.selector),
-            Roles.INFRA_UPGRADE_ROLE
+            accessManager.getTargetFunctionRole(
+                getProxyAdmin(address(accessManager)), ProxyAdmin.upgradeAndCall.selector
+            ),
+            upgradeRole
         );
         assertEq(
-            IAccessManager(accessManager)
-                .getTargetFunctionRole(getProxyAdmin(address(infra.registry)), ProxyAdmin.upgradeAndCall.selector),
-            Roles.INFRA_UPGRADE_ROLE
+            accessManager.getTargetFunctionRole(
+                getProxyAdmin(address(infra.registry)), ProxyAdmin.upgradeAndCall.selector
+            ),
+            upgradeRole
         );
         assertEq(
-            IAccessManager(accessManager)
-                .getTargetFunctionRole(getProxyAdmin(address(infra.moduleFactory)), ProxyAdmin.upgradeAndCall.selector),
-            Roles.INFRA_UPGRADE_ROLE
+            accessManager.getTargetFunctionRole(
+                getProxyAdmin(address(infra.moduleFactory)), ProxyAdmin.upgradeAndCall.selector
+            ),
+            upgradeRole
         );
 
         // MakinaXRegistry component setters are guarded by INFRA_UPGRADE_ROLE
@@ -419,17 +557,14 @@ contract Deploy_Scripts_Test is Base, Constants, Test {
         ];
         for (uint256 i; i < registryComponentSelectors.length; ++i) {
             assertEq(
-                IAccessManager(accessManager)
-                    .getTargetFunctionRole(address(infra.registry), registryComponentSelectors[i]),
-                Roles.INFRA_UPGRADE_ROLE
+                accessManager.getTargetFunctionRole(address(infra.registry), registryComponentSelectors[i]), upgradeRole
             );
         }
 
         // MakinaXRegistry fee collector setter is guarded by INFRA_CONFIG_ROLE
         assertEq(
-            IAccessManager(accessManager)
-                .getTargetFunctionRole(address(infra.registry), MakinaXRegistry.setFeeCollector.selector),
-            Roles.INFRA_CONFIG_ROLE
+            accessManager.getTargetFunctionRole(address(infra.registry), MakinaXRegistry.setFeeCollector.selector),
+            configRole
         );
 
         // ModuleFactory deployment functions are guarded by STRATEGY_DEPLOYMENT_ROLE
@@ -437,9 +572,8 @@ contract Deploy_Scripts_Test is Base, Constants, Test {
             [ModuleFactory.createModule.selector, ModuleFactory.setFreeDeployment.selector];
         for (uint256 i; i < factoryDeploySelectors.length; ++i) {
             assertEq(
-                IAccessManager(accessManager)
-                    .getTargetFunctionRole(address(infra.moduleFactory), factoryDeploySelectors[i]),
-                Roles.STRATEGY_DEPLOYMENT_ROLE
+                accessManager.getTargetFunctionRole(address(infra.moduleFactory), factoryDeploySelectors[i]),
+                deploymentRole
             );
         }
 
@@ -448,27 +582,26 @@ contract Deploy_Scripts_Test is Base, Constants, Test {
             [ModuleFactory.setDefaultProvider.selector, ModuleFactory.setDefaultSwapFeeRate.selector];
         for (uint256 i; i < factoryConfigSelectors.length; ++i) {
             assertEq(
-                IAccessManager(accessManager)
-                    .getTargetFunctionRole(address(infra.moduleFactory), factoryConfigSelectors[i]),
-                Roles.INFRA_CONFIG_ROLE
+                accessManager.getTargetFunctionRole(address(infra.moduleFactory), factoryConfigSelectors[i]), configRole
             );
         }
 
         // Every deployed bridge encoder is guarded as well
         for (uint256 i; i < bridgeIds.length; ++i) {
-            _assertBridgeEncoderAMFunctionRoles(accessManager, bridgeIds[i], bridgeEncoders[i]);
+            _assertBridgeEncoderAMFunctionRoles(accessManager, bridgeIds[i], bridgeEncoders[i], upgradeRole, configRole);
         }
     }
 
-    function _assertBridgeEncoderAMFunctionRoles(address accessManager, uint16 bridgeId, address encoder)
-        internal
-        view
-    {
+    function _assertBridgeEncoderAMFunctionRoles(
+        AccessManagerUpgradeable accessManager,
+        uint16 bridgeId,
+        address encoder,
+        uint64 upgradeRole,
+        uint64 configRole
+    ) internal view {
         // The encoder's transparent proxy admin upgradeAndCall is guarded by INFRA_UPGRADE_ROLE
         assertEq(
-            IAccessManager(accessManager)
-                .getTargetFunctionRole(getProxyAdmin(encoder), ProxyAdmin.upgradeAndCall.selector),
-            Roles.INFRA_UPGRADE_ROLE
+            accessManager.getTargetFunctionRole(getProxyAdmin(encoder), ProxyAdmin.upgradeAndCall.selector), upgradeRole
         );
 
         bytes4[] memory encoderSetterSelectors;
@@ -490,20 +623,17 @@ contract Deploy_Scripts_Test is Base, Constants, Test {
 
         // The encoder setters are guarded by INFRA_CONFIG_ROLE
         for (uint256 i; i < encoderSetterSelectors.length; ++i) {
-            assertEq(
-                IAccessManager(accessManager).getTargetFunctionRole(encoder, encoderSetterSelectors[i]),
-                Roles.INFRA_CONFIG_ROLE
-            );
+            assertEq(accessManager.getTargetFunctionRole(encoder, encoderSetterSelectors[i]), configRole);
         }
     }
 
-    function _assertAMRoleGrants(address accessManager, string memory inputJson) internal view {
-        uint64 adminRole = 0;
+    function _assertAMRoleGrants(AccessManagerUpgradeable accessManager, string memory inputJson) internal view {
+        uint64 adminRole = accessManager.ADMIN_ROLE();
 
         // The super admin is granted ADMIN_ROLE with the configured execution delay
         address superAdmin = vm.parseJsonAddress(inputJson, ".superAdminRoleGrant.account");
         uint32 superAdminDelay = uint32(vm.parseJsonUint(inputJson, ".superAdminRoleGrant.executionDelay"));
-        (bool isMember, uint32 executionDelay) = IAccessManager(accessManager).hasRole(adminRole, superAdmin);
+        (bool isMember, uint32 executionDelay) = accessManager.hasRole(adminRole, superAdmin);
         assertTrue(isMember);
         assertEq(executionDelay, superAdminDelay);
 
@@ -514,16 +644,35 @@ contract Deploy_Scripts_Test is Base, Constants, Test {
             uint64 roleId = uint64(vm.parseJsonUint(inputJson, string.concat(base, ".roleId")));
             address account = vm.parseJsonAddress(inputJson, string.concat(base, ".account"));
             uint32 expectedDelay = uint32(vm.parseJsonUint(inputJson, string.concat(base, ".executionDelay")));
-            (isMember, executionDelay) = IAccessManager(accessManager).hasRole(roleId, account);
+            (isMember, executionDelay) = accessManager.hasRole(roleId, account);
             assertTrue(isMember);
             assertEq(executionDelay, expectedDelay);
             ++len;
         }
         assertTrue(len > 0);
+    }
 
-        // The deployer no longer holds ADMIN_ROLE
-        (isMember,) = IAccessManager(accessManager).hasRole(adminRole, deployMakinaX.deployer());
-        assertFalse(isMember);
+    function _assertRoleGuardians(AccessManagerUpgradeable accessManager) internal view {
+        assertEq(accessManager.getRoleGuardian(Roles.INFRA_CONFIG_ROLE), Roles.GUARDIAN_ROLE);
+        assertEq(accessManager.getRoleGuardian(Roles.STRATEGY_DEPLOYMENT_ROLE), Roles.GUARDIAN_ROLE);
+        assertEq(accessManager.getRoleGuardian(Roles.INFRA_UPGRADE_ROLE), Roles.GUARDIAN_ROLE);
+    }
+
+    /// @dev Checks that `deployer` holds exactly ADMIN_ROLE, INFRA_CONFIG_ROLE and INFRA_UPGRADE_ROLE, with no delay, so
+    ///      that renouncing these leaves it no role.
+    function _assertKeepsInfraSetupAccess(AccessManagerUpgradeable accessManager, address deployer) internal view {
+        uint64[3] memory keptRoles = [accessManager.ADMIN_ROLE(), Roles.INFRA_CONFIG_ROLE, Roles.INFRA_UPGRADE_ROLE];
+        for (uint256 i; i < keptRoles.length; ++i) {
+            (bool isMember, uint32 executionDelay) = accessManager.hasRole(keptRoles[i], deployer);
+            assertTrue(isMember);
+            assertEq(executionDelay, 0);
+        }
+
+        uint64[2] memory otherRoles = [Roles.STRATEGY_DEPLOYMENT_ROLE, Roles.GUARDIAN_ROLE];
+        for (uint256 i; i < otherRoles.length; ++i) {
+            (bool isMember,) = accessManager.hasRole(otherRoles[i], deployer);
+            assertFalse(isMember);
+        }
     }
 
     function _bridgesTargetsLength(string memory inputJson) internal view returns (uint256 len) {

@@ -60,7 +60,11 @@ abstract contract Base_Test is Base, Constants, Test {
         setupMakinaXRegistry(makinaXInfra, dao, new uint16[](0), new address[](0));
 
         setupAccessManagerRoles(
-            accessManager, AMRoleGrant({roleId: 0, account: dao, executionDelay: 0}), new AMRoleGrant[](0), deployer
+            accessManager,
+            AMRoleGrant({roleId: 0, account: dao, executionDelay: 0}),
+            new AMRoleGrant[](0),
+            deployer,
+            false
         );
     }
 }
